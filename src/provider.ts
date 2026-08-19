@@ -58,7 +58,7 @@ export function resolveBaseURL(baseURL: string | undefined, allowCustom: boolean
   try {
     parsed = new URL(raw)
   } catch {
-    throw new WebError(`Tavily baseURL is invalid: ${JSON.stringify(raw)}`, 'WEB_PROVIDER_ERROR')
+    throw new WebError('Tavily baseURL is invalid', 'WEB_PROVIDER_ERROR')
   }
   if (parsed.username.length > 0 || parsed.password.length > 0 || parsed.search.length > 0 || parsed.hash.length > 0) {
     throw new WebError('Tavily baseURL must not contain credentials, query, or fragment', 'WEB_PROVIDER_ERROR')

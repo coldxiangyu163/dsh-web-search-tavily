@@ -183,6 +183,20 @@ describe('base URL policy', () => {
     expect(resolveBaseURL('https://proxy.test/v1///', true)).toBe('https://proxy.test/v1')
   })
 
+  it('does not expose credentials embedded in a malformed keyless endpoint', () => {
+    expect.assertions(4)
+    const raw = 'https://user:tvly-secret@['
+    try {
+      resolveBaseURL(raw, false)
+    } catch (error: unknown) {
+      const message = (error as Error).message
+      expect(message).toBe('Tavily baseURL is invalid')
+      expect(message).not.toContain(raw)
+      expect(message).not.toContain('tvly-secret')
+      expect(message).not.toContain('user')
+    }
+  })
+
   it.each([
     ['not a URL', false, 'Tavily baseURL is invalid'],
     ['https://user:pass@api.tavily.com', true, 'must not contain credentials'],
