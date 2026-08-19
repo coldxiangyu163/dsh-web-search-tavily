@@ -1,0 +1,14 @@
+# Mount this package as a Tavily search provider while retaining the official
+# @deepseek-ai/dsh-web Service Definition and @deepseek-ai/dsh-tool-web Consumer.
+- insert:
+    - id: web-search-tavily
+      name: '@coldxiangyu163/dsh-web-search-tavily'
+      config:
+        apiKeyEnv: TAVILY_API_KEY
+
+# A user's later profile patch can replace this complete web config to select a
+# different provider. The rc.7 base row currently has no other config fields.
+- id: web
+  name: '@deepseek-ai/dsh-web'
+  config:
+    searchProvider: tavily
