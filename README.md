@@ -104,7 +104,7 @@ bundle 已提供可直接运行的默认配置。用户 profile 的 `cordis.patc
 - `include_images: false`
 - `redirect: error`
 
-Tavily 排序原样保留；每项只映射 URL、可选标题、摘要和发布日期。numeric score、未知字段和服务端意外返回的 generated answer 不进入模型上下文。成功响应在映射前进行运行时结构与字段校验；畸形 JSON、错误字段类型、非 HTTP(S) URL、过大响应、网络失败和 redirect 均稳定映射为 `WEB_PROVIDER_ERROR`。调用方取消映射为 `WEB_ABORTED`，provider timeout 映射为带明确消息的 `WEB_PROVIDER_ERROR`。
+Tavily 排序原样保留；每项只映射 URL、可选标题、摘要和发布日期。numeric score、未知字段和服务端意外返回的 generated answer 不进入模型上下文。响应 body 以字节流读取，超过 2 MiB 时立即取消；成功响应在映射前进行运行时结构与字段校验。畸形 JSON、错误字段类型、非 HTTP(S) URL、过大响应、网络失败和 redirect 均稳定映射为 `WEB_PROVIDER_ERROR`。调用方取消会中止仍在读取的 response body 并映射为 `WEB_ABORTED`，provider timeout 映射为带明确消息的 `WEB_PROVIDER_ERROR`。
 
 ## 安全说明与限制
 

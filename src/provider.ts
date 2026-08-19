@@ -100,16 +100,60 @@ async function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise
   })
 }
 
+function responseSizeError(): RangeError {
+  return new RangeError(`response exceeds ${TAVILY_MAX_RESPONSE_BYTES} bytes`)
+}
+
+function cancelReader(reader: ReadableStreamDefaultReader<Uint8Array>, reason: unknown): void {
+  void reader.cancel(reason).catch(() => undefined)
+}
+
 async function responseJson(response: Response, signal: AbortSignal): Promise<unknown> {
   const length = response.headers.get('content-length')
   if (length !== null && /^\d+$/u.test(length) && Number(length) > TAVILY_MAX_RESPONSE_BYTES) {
-    throw new RangeError(`response exceeds ${TAVILY_MAX_RESPONSE_BYTES} bytes`)
+    const error = responseSizeError()
+    if (response.body !== null) cancelReader(response.body.getReader(), error)
+    throw error
   }
-  const text = await abortable(response.text(), signal)
-  if (new TextEncoder().encode(text).byteLength > TAVILY_MAX_RESPONSE_BYTES) {
-    throw new RangeError(`response exceeds ${TAVILY_MAX_RESPONSE_BYTES} bytes`)
+
+  if (response.body === null) return JSON.parse('') as unknown
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  let canRelease = true
+  try {
+    while (true) {
+      let next: ReadableStreamReadResult<Uint8Array>
+      try {
+        next = await abortable(reader.read(), signal)
+      } catch (error: unknown) {
+        if (signal.aborted) {
+          canRelease = false
+          cancelReader(reader, signal.reason)
+        }
+        throw error
+      }
+      if (next.done) break
+      total += next.value.byteLength
+      if (total > TAVILY_MAX_RESPONSE_BYTES) {
+        const error = responseSizeError()
+        canRelease = false
+        cancelReader(reader, error)
+        throw error
+      }
+      chunks.push(next.value)
+    }
+  } finally {
+    if (canRelease) reader.releaseLock()
   }
-  return JSON.parse(text) as unknown
+
+  const bytes = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return JSON.parse(new TextDecoder().decode(bytes)) as unknown
 }
 
 function timeoutError(timeoutMs: number, cause: unknown): WebError {

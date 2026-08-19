@@ -1,5 +1,13 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import Include from '@deepseek-ai/cordis-plugin-include'
+import Loader from '@deepseek-ai/cordis-plugin-loader'
 import CredentialProvider from '@deepseek-ai/dsh-credentials'
 import type {
   CredentialInfo,
@@ -43,6 +51,26 @@ function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
   })
 }
 
+function streamResponse(chunks: string[], cancel?: (reason: unknown) => void): Response {
+  const encoder = new TextEncoder()
+  const source: UnderlyingDefaultSource<Uint8Array> = {
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk))
+      controller.close()
+    },
+    ...(cancel === undefined ? {} : { cancel }),
+  }
+  return new Response(new ReadableStream<Uint8Array>(source))
+}
+
+function rejectingStreamResponse(error: unknown, init?: ResponseInit): Response {
+  return new Response(new ReadableStream<Uint8Array>({
+    pull() {
+      return Promise.reject(error)
+    },
+  }), init)
+}
+
 class MemoryCredentials extends CredentialProvider {
   constructor(ctx: Context, private readonly value?: string) {
     super(ctx)
@@ -65,11 +93,22 @@ class MemoryCredentials extends CredentialProvider {
   }
 }
 
+let loaderContext: Context | undefined
+let loaderRoot: string | undefined
+const servers: Server[] = []
+
 beforeEach(() => {
   vi.stubEnv('TAVILY_API_KEY', '')
 })
 
-afterEach(() => {
+afterEach(async () => {
+  await loaderContext?.fiber.dispose()
+  loaderContext = undefined
+  if (loaderRoot !== undefined) await rm(loaderRoot, { recursive: true, force: true })
+  loaderRoot = undefined
+  await Promise.all(servers.splice(0).map(server => new Promise<void>((resolve, reject) => {
+    server.close(error => error === undefined ? resolve() : reject(error))
+  })))
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
 })
@@ -226,15 +265,12 @@ describe('provider failures and cancellation', () => {
     await expect(provider().search({ query: 'q' })).rejects.toThrow('Tavily API error (HTTP 502)')
   })
 
-  it('maps network, redirect, invalid JSON, wrong shape, and oversized bodies', async () => {
+  it('maps network, timeout, invalid JSON, wrong shape, and an empty body', async () => {
     vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new TypeError('offline'))))
     await expect(provider().search({ query: 'q' })).rejects.toThrow('Tavily search request failed: TypeError: offline')
 
     vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new DOMException('timeout', 'TimeoutError'))))
     await expect(provider().search({ query: 'q' })).rejects.toThrow('Tavily search timed out after 10000ms')
-
-    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new TypeError('redirect mode is set to error'))))
-    await expect(provider().search({ query: 'q' })).rejects.toThrow(/redirect mode is set to error/)
 
     vi.stubGlobal('fetch', vi.fn(async () => new Response('not-json')))
     await expect(provider().search({ query: 'q' })).rejects.toThrow('unprocessable response body')
@@ -242,12 +278,63 @@ describe('provider failures and cancellation', () => {
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ results: {} })))
     await expect(provider().search({ query: 'q' })).rejects.toThrow('response.results must be an array')
 
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null)))
+    await expect(provider().search({ query: 'q' })).rejects.toThrow('unprocessable response body')
+  })
+
+  it('rejects a real redirect without contacting its target', async () => {
+    let targetRequests = 0
+    const server = createServer((request, response) => {
+      if (request.url === '/target') {
+        targetRequests += 1
+        response.end(JSON.stringify({ results: [] }))
+        return
+      }
+      response.writeHead(302, { location: '/target' })
+      response.end()
+    })
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', resolve)
+    })
+    servers.push(server)
+    const address = server.address() as AddressInfo
+
+    await expect(provider({
+      apiKey: 'credential',
+      baseURL: `http://127.0.0.1:${String(address.port)}`,
+    }).search({ query: 'q' })).rejects.toMatchObject({ code: 'WEB_PROVIDER_ERROR' })
+    expect(targetRequests).toBe(0)
+  })
+
+  it('enforces the response byte bound while streaming and cancels oversized bodies', async () => {
+    const valid = '{"results":[]}'
+    const exact = valid + ' '.repeat(TAVILY_MAX_RESPONSE_BYTES - valid.length)
+    vi.stubGlobal('fetch', vi.fn(async () => streamResponse([
+      exact.slice(0, TAVILY_MAX_RESPONSE_BYTES / 2),
+      exact.slice(TAVILY_MAX_RESPONSE_BYTES / 2),
+    ])))
+    await expect(provider().search({ query: 'q' })).resolves.toEqual({ sources: [], truncated: false })
+
+    const cancel = vi.fn()
+    const bytes = new TextEncoder().encode(exact + ' ')
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes)
+      },
+      cancel,
+    }))))
+    await expect(provider().search({ query: 'q' })).rejects.toThrow(/response exceeds/)
+    expect(cancel).toHaveBeenCalledOnce()
+
     vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', {
       headers: { 'content-length': String(TAVILY_MAX_RESPONSE_BYTES + 1) },
     })))
     await expect(provider().search({ query: 'q' })).rejects.toThrow(/response exceeds/)
 
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(`"${'x'.repeat(TAVILY_MAX_RESPONSE_BYTES)}"`)))
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, {
+      headers: { 'content-length': String(TAVILY_MAX_RESPONSE_BYTES + 1) },
+    })))
     await expect(provider().search({ query: 'q' })).rejects.toThrow(/response exceeds/)
   })
 
@@ -262,26 +349,32 @@ describe('provider failures and cancellation', () => {
   })
 
   it('preserves aborts from fetch and both response-body paths', async () => {
-    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new DOMException('aborted', 'AbortError'))))
+    const abort = new DOMException('aborted', 'AbortError')
+    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(abort)))
     await expect(provider().search({ query: 'q' }))
       .rejects.toThrow(expect.objectContaining({ code: 'WEB_ABORTED' }))
 
-    vi.stubGlobal('fetch', vi.fn(async () => ({
-      ok: true,
-      headers: new Headers(),
-      text: () => Promise.reject(new DOMException('aborted', 'AbortError')),
-    }) as Response))
+    vi.stubGlobal('fetch', vi.fn(async () => rejectingStreamResponse(abort)))
     await expect(provider().search({ query: 'q' }))
       .rejects.toThrow(expect.objectContaining({ code: 'WEB_ABORTED' }))
 
-    vi.stubGlobal('fetch', vi.fn(async () => ({
-      ok: false,
-      status: 500,
-      headers: new Headers(),
-      text: () => Promise.reject(new DOMException('aborted', 'AbortError')),
-    }) as Response))
+    vi.stubGlobal('fetch', vi.fn(async () => rejectingStreamResponse(abort, { status: 500 })))
     await expect(provider().search({ query: 'q' }))
       .rejects.toThrow(expect.objectContaining({ code: 'WEB_ABORTED' }))
+  })
+
+  it('cancels a pending response body when the provider times out', async () => {
+    const cancel = vi.fn(() => {
+      throw new Error('underlying cancellation failed')
+    })
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+      start() {},
+      cancel,
+    }))))
+
+    await expect(provider({ timeoutMs: 5 }).search({ query: 'q' }))
+      .rejects.toMatchObject({ code: 'WEB_PROVIDER_ERROR', message: 'Tavily search timed out after 5ms' })
+    expect(cancel).toHaveBeenCalledOnce()
   })
 
   it('enforces a provider timeout during fetch and credential resolution', async () => {
@@ -300,6 +393,55 @@ describe('provider failures and cancellation', () => {
 })
 
 describe('Cordis plugin composition', () => {
+  it('boots omitted bundle defaults through the real Loader in keyless mode', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ results: [] }))
+    vi.stubGlobal('fetch', fetchMock)
+    loaderRoot = await mkdtemp(join(tmpdir(), 'dsh-tavily-loader-'))
+    const configPath = join(loaderRoot, 'cordis.yml')
+    await writeFile(configPath, [
+      '- id: web',
+      "  name: 'test-web'",
+      '  config:',
+      '    searchProvider: tavily',
+      '- id: tavily',
+      "  name: '@coldxiangyu163/dsh-web-search-tavily'",
+      '',
+    ].join('\n'))
+
+    const ctx = new Context()
+    loaderContext = ctx
+    ctx.baseUrl = pathToFileURL(loaderRoot).href + '/'
+    await ctx.plugin(Loader)
+    ctx.loader.builtins.include = Include
+    const modules = new Map<string, unknown>([
+      ['test-web', WebRuntime],
+      ['@coldxiangyu163/dsh-web-search-tavily', plugin],
+    ])
+    ctx.loader.internal = {
+      version: 'v2',
+      async import(specifier: string) {
+        if (!modules.has(specifier)) throw new Error(`unexpected Loader import: ${specifier}`)
+        return modules.get(specifier)
+      },
+    } as unknown as NonNullable<typeof ctx.loader.internal>
+    await ctx.loader.create({
+      name: 'cordis:include',
+      config: { path: pathToFileURL(configPath).href },
+    })
+    await ctx.loader.await()
+
+    await expect(ctx.web.search({ query: 'loader-defaults' }))
+      .resolves.toEqual({ sources: [], truncated: false })
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    expect(url).toBe('https://api.tavily.com/search')
+    expect(init.headers).toMatchObject({ 'x-tavily-access-mode': 'keyless' })
+    expect(JSON.parse(init.body as string)).toMatchObject({
+      search_depth: 'basic',
+      max_results: 5,
+      chunks_per_source: 3,
+    })
+  })
+
   it('registers and disposes against the rc.7 web seam in keyless mode', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ results: [] })))
     const ctx = new Context()
@@ -312,18 +454,26 @@ describe('Cordis plugin composition', () => {
       .rejects.toThrow(expect.objectContaining({ code: 'WEB_PROVIDER_CONFIGURED_MISSING' }))
   })
 
-  it('uses the credentials seam before the launch environment', async () => {
+  it('treats the credentials seam as authoritative over the launch environment', async () => {
     vi.stubEnv('TAVILY_API_KEY', 'environment-key')
     const fetchMock = vi.fn(async () => jsonResponse({ results: [] }))
     vi.stubGlobal('fetch', fetchMock)
-    const ctx = new Context()
-    await ctx.plugin(WebRuntime, { searchProvider: 'tavily' })
-    await ctx.plugin(MemoryCredentials, 'credential-key')
-    await ctx.plugin(plugin, { apiKeyEnv: 'TAVILY_API_KEY' })
-    await ctx.web.search({ query: 'q' })
+
+    const configured = new Context()
+    await configured.plugin(WebRuntime, { searchProvider: 'tavily' })
+    await configured.plugin(MemoryCredentials, 'credential-key')
+    await configured.plugin(plugin, { apiKeyEnv: 'TAVILY_API_KEY' })
+    await configured.web.search({ query: 'configured' })
+
+    const missing = new Context()
+    await missing.plugin(WebRuntime, { searchProvider: 'tavily' })
+    await missing.plugin(MemoryCredentials)
+    await missing.plugin(plugin, { apiKeyEnv: 'TAVILY_API_KEY' })
+    await missing.web.search({ query: 'missing' })
+
     const calls = fetchMock.mock.calls as unknown as Array<[unknown, RequestInit]>
-    const first = calls[0]!
-    expect((first[1].headers as Record<string, string>).authorization).toBe('Bearer credential-key')
+    expect((calls[0]![1].headers as Record<string, string>).authorization).toBe('Bearer credential-key')
+    expect((calls[1]![1].headers as Record<string, string>)['x-tavily-access-mode']).toBe('keyless')
   })
 
   it('covers direct default, blank, and literal plugin configuration', async () => {
